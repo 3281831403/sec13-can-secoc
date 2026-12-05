@@ -69,8 +69,10 @@ def normalize_freshness(text):
     for part, limit in zip(parts, FRESHNESS_MAX):
         if not part.isdigit():
             raise ValueError(ERROR)
+        if len(part) > 1 and part[0] == "0":
+            raise ValueError(ERROR)
         number = int(part)
-        if number > limit + 1:
+        if number > limit:
             raise ValueError(ERROR)
         values.append(number)
     return {"trip": values[0], "reset": values[1], "counter": values[2]}
@@ -82,15 +84,18 @@ def parse_frame(text):
     parts = body.split("|")
     if len(parts) != FIELD_COUNT:
         raise ValueError(ERROR)
-        raise ValueError(ERROR)
     ident, payload, freshness, mac = parts
-    if len(ident) > 3 or not HEX_PATTERN.fullmatch(ident.lower()):
+    if len(ident) != 3 or not HEX_PATTERN.fullmatch(ident.lower()):
         raise ValueError(ERROR)
     number = int(ident, 16)
     if number > 0x7FF:
         raise ValueError(ERROR)
     payload = payload.lower()
-    if not HEX_PATTERN.fullmatch(payload) or not 2 <= len(payload) <= MAX_PAYLOAD * 2:
+    if (
+        not HEX_PATTERN.fullmatch(payload)
+        or len(payload) % 2 != 0
+        or not 2 <= len(payload) <= MAX_PAYLOAD * 2
+    ):
         raise ValueError(ERROR)
     mac = mac.lower()
     if len(mac) != 8 or not HEX_PATTERN.fullmatch(mac):
@@ -113,7 +118,7 @@ def freshness_value(trip, reset, counter):
         if not 0 <= number <= limit:
             raise ValueError(ERROR)
         values.append(number)
-    packed = (values[0] << 48) | (values[1] << 40) | values[2]
+    packed = (values[0] << 48) | (values[1] << 32) | values[2]
     return "%014x" % packed
 
 
@@ -125,7 +130,7 @@ def truncate_mac(mac, bits):
     chars = bits // 4
     if len(body) < chars:
         raise ValueError(ERROR)
-    return body[-chars:]
+    return body[:chars]
 
 
 def verify_frame(frame, key, width=32):
@@ -137,7 +142,11 @@ def verify_frame(frame, key, width=32):
         raise ValueError(ERROR)
     fresh = frame["freshness"]
     packed = freshness_value(fresh["trip"], fresh["reset"], fresh["counter"])
-    message = frame["id"].to_bytes(2, "big") + bytes.fromhex(packed)
+    message = (
+        frame["id"].to_bytes(2, "big")
+        + bytes.fromhex(frame["payload"])
+        + bytes.fromhex(packed)
+    )
     digest = hmac.new(bytes.fromhex(material), message, hashlib.sha256).hexdigest()
     expected = truncate_mac(digest, width)
     if not hmac.compare_digest(expected, frame["mac"]):
@@ -157,11 +166,11 @@ def accept_freshness(last, incoming, window=DEFAULT_WINDOW):
         raise ValueError(ERROR)
     value = _composite(incoming)
     previous = _composite(last)
-    if value < previous:
+    if value <= previous:
         return {"state": "rejected", "reason": "stale_counter", "value": value}
     if incoming["trip"] == last["trip"] and incoming["reset"] == last["reset"]:
         gap = incoming["counter"] - last["counter"]
-        if gap > window * 1000:
+        if gap > window:
             return {"state": "rejected", "reason": "outside_window", "value": value}
     return {"state": "ok", "reason": "", "value": value}
 
@@ -201,7 +210,10 @@ def run_secoc_rx(document):
         accepted = normalize_freshness(last) if last is not None else None
     except (TypeError, ValueError):
         return _reject(result, "freshness", "malformed_last", {})
-    carried = dict(frame["freshness"])
+    # The receive state only advances on a fully accepted frame; while a frame
+    # is being walked the state carried into every refusal is the previous
+    # accepted freshness, so a rejection never moves the window forward.
+    carried = dict(accepted) if accepted is not None else {}
     decision = accept_freshness(accepted, frame["freshness"], document["window"])
     if decision["state"] != "ok":
         return _reject(result, "replay", decision["reason"], carried)
